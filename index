@@ -1,0 +1,142 @@
+<?php
+/**
+ * ziploader — paste a ZIP URL, download it to the server, extract it.
+ *
+ * Drop this folder somewhere web-accessible on your panel site.
+ * Set a strong TOKEN below before you expose it to the internet.
+ */
+
+// ==== config ====
+$TOKEN     = getenv('ZIPLOADER_TOKEN') ?: 'change-me-now';   // ?token=... or set env
+$BASE_DIR  = getenv('ZIPLOADER_BASE')  ?: __DIR__ . '/extracted';
+$TMP_DIR   = sys_get_temp_dir();
+$MAX_BYTES = 500 * 1024 * 1024; // 500 MB cap
+// ================
+
+@mkdir($BASE_DIR, 0755, true);
+
+// simple token gate
+$given = $_GET['token'] ?? $_POST['token'] ?? '';
+if (!hash_equals($TOKEN, (string)$given)) {
+    http_response_code(401);
+    echo form_html('', '', 'Enter token to continue.');
+    exit;
+}
+
+$msg = '';
+$log = [];
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST['zip_url'])) {
+    $url    = trim($_POST['zip_url']);
+    $folder = preg_replace('/[^A-Za-z0-9_\-]/', '', $_POST['folder'] ?? '');
+    if ($folder === '') $folder = 'zip_' . date('Ymd_His');
+
+    $dest = rtrim($BASE_DIR, '/') . '/' . $folder;
+
+    try {
+        if (!preg_match('#^https?://#i', $url)) {
+            throw new RuntimeException('URL must start with http:// or https://');
+        }
+
+        $log[] = "Downloading: $url";
+        $tmpZip = tempnam($TMP_DIR, 'zl_') . '.zip';
+        download($url, $tmpZip, $MAX_BYTES);
+        $log[] = 'Saved: ' . $tmpZip . ' (' . fmt_bytes(filesize($tmpZip)) . ')';
+
+        if (!is_dir($dest) && !mkdir($dest, 0755, true)) {
+            throw new RuntimeException("Cannot create $dest");
+        }
+
+        $zip = new ZipArchive();
+        if ($zip->open($tmpZip) !== true) {
+            throw new RuntimeException('Not a valid zip file');
+        }
+        $count = $zip->numFiles;
+        if (!$zip->extractTo($dest)) {
+            throw new RuntimeException('Extract failed');
+        }
+        $zip->close();
+        @unlink($tmpZip);
+
+        $log[] = "Extracted $count entries into: $dest";
+        $msg = "✅ Done. Extracted to <code>" . htmlspecialchars($dest) . "</code>";
+    } catch (Throwable $e) {
+        $msg = "❌ " . htmlspecialchars($e->getMessage());
+    }
+}
+
+echo form_html($_POST['zip_url'] ?? '', $_POST['folder'] ?? '', $msg, $log, $given);
+
+
+// ---- helpers ----
+function download(string $url, string $dest, int $max): void {
+    $fp = fopen($dest, 'w+');
+    if (!$fp) throw new RuntimeException('Cannot open temp file');
+
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_FILE           => $fp,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS      => 5,
+        CURLOPT_TIMEOUT        => 600,
+        CURLOPT_CONNECTTIMEOUT => 30,
+        CURLOPT_USERAGENT      => 'ziploader/1.0',
+        CURLOPT_NOPROGRESS     => false,
+        CURLOPT_PROGRESSFUNCTION => function ($ch, $dlTotal, $dlNow) use ($max) {
+            return ($dlNow > $max) ? 1 : 0; // abort if too big
+        },
+    ]);
+    $ok   = curl_exec($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $err  = curl_error($ch);
+    curl_close($ch);
+    fclose($fp);
+
+    if (!$ok)             throw new RuntimeException("cURL error: $err");
+    if ($code >= 400)     throw new RuntimeException("HTTP $code from source");
+    if (filesize($dest) > $max) throw new RuntimeException('File exceeds size limit');
+}
+
+function fmt_bytes(int $b): string {
+    foreach (['B','KB','MB','GB'] as $u) {
+        if ($b < 1024) return round($b, 1) . " $u";
+        $b = (int)($b / 1024);
+    }
+    return "$b TB";
+}
+
+function form_html(string $url, string $folder, string $msg = '', array $log = [], string $token = ''): string {
+    $url    = htmlspecialchars($url);
+    $folder = htmlspecialchars($folder);
+    $token  = htmlspecialchars($token);
+    $logHtml   = $log ? '<pre>' . htmlspecialchars(implode("\n", $log)) . '</pre>' : '';
+    $msg_block = $msg ? "<div class=\"msg\">{$msg}</div>" : '';
+    return <<<HTML
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ziploader</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;color:#222}
+  input,button{font:inherit;padding:8px 10px;width:100%;box-sizing:border-box;margin:4px 0 14px}
+  button{background:#111;color:#fff;border:0;cursor:pointer;width:auto;padding:10px 18px}
+  label{font-weight:600;font-size:14px}
+  .msg{padding:10px;border-radius:6px;background:#f4f4f4;margin:12px 0}
+  pre{background:#111;color:#0f0;padding:10px;border-radius:6px;overflow:auto;font-size:12px}
+  code{background:#eee;padding:2px 4px;border-radius:3px}
+</style></head><body>
+<h2>ziploader</h2>
+<p style="color:#666">Paste a ZIP URL, server downloads and extracts it.</p>
+{$msg_block}
+<form method="post">
+  <input type="hidden" name="token" value="{$token}">
+  <label>ZIP URL</label>
+  <input name="zip_url" placeholder="https://example.com/file.zip" value="{$url}" required>
+  <label>Folder name (optional)</label>
+  <input name="folder" placeholder="my_project" value="{$folder}">
+  <button type="submit">Download &amp; Extract</button>
+</form>
+{$logHtml}
+</body></html>
+HTML;
+}
+
+// (small trick: build msg_block just above so the heredoc stays clean)
